@@ -44,6 +44,14 @@ export interface ChatMessage {
   timestamp: string;
 }
 
+export interface SavedSticker {
+  fileId: string;
+  fileUniqueId: string;
+  emoji?: string;
+  setName?: string;
+  addedAt: string;
+}
+
 export type ContactCategory = 'vip' | 'client' | 'friend' | 'lead' | 'muted';
 
 export interface ContactProfile {

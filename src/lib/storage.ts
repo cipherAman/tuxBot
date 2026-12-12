@@ -1,6 +1,6 @@
 import { Redis } from '@upstash/redis';
 import { CONFIG, isRedisConfigured } from './config';
-import { AutomationRule, BotLog, BotSettings, ChatMessage, ContactProfile, ContactCategory, ChannelDocument } from './types';
+import { AutomationRule, BotLog, BotSettings, ChatMessage, ContactProfile, ContactCategory, ChannelDocument, SavedSticker } from './types';
 import { nanoid } from 'nanoid';
 
 // Pre-seeded starter automation rules
@@ -83,6 +83,8 @@ declare global {
     settings: BotSettings;
     contacts: Map<string, ContactProfile>;
     documents: Map<string, ChannelDocument>;
+    stickers: Map<string, SavedSticker>;
+    indexedStickerSets: Set<string>;
     ownerStatus: {
       manualMode: 'online' | 'offline' | 'auto';
       lastActiveAt?: number;
@@ -100,6 +102,8 @@ if (!global.__tuxBotMemoryStorage) {
     settings: { ...DEFAULT_SETTINGS },
     contacts: new Map(),
     documents: new Map(),
+    stickers: new Map(),
+    indexedStickerSets: new Set(),
     ownerStatus: {
       manualMode: 'auto',
       lastActiveAt: undefined,
@@ -113,6 +117,12 @@ if (!memoryStorage.contacts) {
 }
 if (!memoryStorage.documents) {
   memoryStorage.documents = new Map();
+}
+if (!memoryStorage.stickers) {
+  memoryStorage.stickers = new Map();
+}
+if (!memoryStorage.indexedStickerSets) {
+  memoryStorage.indexedStickerSets = new Set();
 }
 if (!memoryStorage.ownerStatus) {
   memoryStorage.ownerStatus = {
@@ -707,6 +717,110 @@ export class StorageService {
 
     // If query was specific but nothing matched, return empty so bot can explain what's available
     return [];
+  }
+
+  // --- Sticker Pool ---
+
+  static async getStickers(): Promise<SavedSticker[]> {
+    if (this.redis) {
+      try {
+        const stickers = await this.redis.get<SavedSticker[]>('tuxbot:stickers');
+        if (Array.isArray(stickers)) {
+          stickers.forEach((s) => memoryStorage.stickers.set(s.fileUniqueId, s));
+          return stickers;
+        }
+      } catch (err) {
+        console.error('Redis getStickers error:', err);
+      }
+    }
+    return Array.from(memoryStorage.stickers.values());
+  }
+
+  static async saveStickers(
+    incoming: Array<{ fileId: string; fileUniqueId: string; emoji?: string; setName?: string }>
+  ): Promise<number> {
+    if (incoming.length === 0) return 0;
+
+    const existing = await this.getStickers();
+    const byUniqueId = new Map<string, SavedSticker>();
+    existing.forEach((s) => byUniqueId.set(s.fileUniqueId, s));
+
+    const now = new Date().toISOString();
+    let addedCount = 0;
+
+    for (const item of incoming) {
+      if (!item.fileId || !item.fileUniqueId) continue;
+      if (!byUniqueId.has(item.fileUniqueId)) {
+        addedCount += 1;
+      }
+      byUniqueId.set(item.fileUniqueId, {
+        fileId: item.fileId,
+        fileUniqueId: item.fileUniqueId,
+        emoji: item.emoji,
+        setName: item.setName,
+        addedAt: byUniqueId.get(item.fileUniqueId)?.addedAt || now,
+      });
+    }
+
+    // Keep pool bounded so Redis/memory payloads stay fast
+    const updated = Array.from(byUniqueId.values()).slice(-400);
+
+    if (this.redis) {
+      try {
+        await this.redis.set('tuxbot:stickers', updated);
+      } catch (err) {
+        console.error('Redis saveStickers error:', err);
+      }
+    }
+    memoryStorage.stickers.clear();
+    updated.forEach((s) => memoryStorage.stickers.set(s.fileUniqueId, s));
+
+    return addedCount;
+  }
+
+  static async clearStickers(): Promise<void> {
+    if (this.redis) {
+      try {
+        await this.redis.set('tuxbot:stickers', []);
+      } catch (err) {
+        console.error('Redis clearStickers error:', err);
+      }
+    }
+    memoryStorage.stickers.clear();
+  }
+
+  static async getIndexedStickerSets(): Promise<string[]> {
+    if (this.redis) {
+      try {
+        const sets = await this.redis.get<string[]>('tuxbot:sticker_sets');
+        if (Array.isArray(sets)) {
+          sets.forEach((s) => memoryStorage.indexedStickerSets.add(s));
+          return sets;
+        }
+      } catch (err) {
+        console.error('Redis getIndexedStickerSets error:', err);
+      }
+    }
+    return Array.from(memoryStorage.indexedStickerSets.values());
+  }
+
+  static async markStickerSetIndexed(setName: string): Promise<void> {
+    const cleanName = setName.trim();
+    if (!cleanName) return;
+
+    const existing = await this.getIndexedStickerSets();
+    const set = new Set(existing);
+    set.add(cleanName);
+    const updated = Array.from(set);
+
+    if (this.redis) {
+      try {
+        await this.redis.set('tuxbot:sticker_sets', updated);
+      } catch (err) {
+        console.error('Redis markStickerSetIndexed error:', err);
+      }
+    }
+    memoryStorage.indexedStickerSets.add(cleanName);
   }
 }
 

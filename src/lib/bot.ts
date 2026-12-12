@@ -4,8 +4,130 @@ import { StorageService } from './storage';
 import { AutomationEngine } from './automation';
 import { GeminiService } from './gemini';
 import { buildTuxSystemInstruction } from './persona';
+import {
+  ensureStickerPool,
+  extractStickerSetName,
+  getAvailableStickerSummary,
+  indexStickerSet,
+  learnStickerFromMessage,
+  parseStickerDirective,
+  pickStickerForEmoji,
+} from './stickers';
+import type { ContactCategory, ContactProfile, SavedSticker } from './types';
 
 let botInstance: Bot | null = null;
+
+async function replyMarkdownSafe(ctx: Context, text: string): Promise<void> {
+  try {
+    await ctx.reply(text, { parse_mode: 'Markdown' });
+  } catch {
+    await ctx.reply(text);
+  }
+}
+
+async function sendTuxReply(
+  ctx: Context,
+  rawReply: string,
+  stickers: SavedSticker[]
+): Promise<{ sentText: string; stickerEmoji?: string }> {
+  const parsed = parseStickerDirective(rawReply);
+
+  if (parsed.cleanText) {
+    await replyMarkdownSafe(ctx, parsed.cleanText);
+  }
+
+  let sentStickerEmoji: string | undefined;
+  if (parsed.stickerEmoji) {
+    const chosen = pickStickerForEmoji(stickers, parsed.stickerEmoji);
+    if (chosen) {
+      try {
+        await ctx.replyWithSticker(chosen.fileId);
+        sentStickerEmoji = chosen.emoji || parsed.stickerEmoji;
+      } catch (err) {
+        console.warn('Failed to send sticker:', err);
+        if (!parsed.cleanText) {
+          await ctx.reply(parsed.stickerEmoji);
+        }
+      }
+    } else if (!parsed.cleanText) {
+      await ctx.reply(parsed.stickerEmoji);
+    }
+  } else if (!parsed.cleanText) {
+    await replyMarkdownSafe(ctx, rawReply);
+  }
+
+  return { sentText: parsed.cleanText, stickerEmoji: sentStickerEmoji };
+}
+
+async function generateAndSendTuxChatReply(
+  ctx: Context,
+  params: {
+    userId: number;
+    firstName?: string;
+    prompt: string;
+    customInstructions?: string;
+    contactCategory?: ContactCategory;
+  }
+): Promise<{ sentText: string; stickerEmoji?: string; rawReply: string }> {
+  const [settings, stickers] = await Promise.all([
+    StorageService.getSettings(),
+    ensureStickerPool(ctx.api),
+  ]);
+
+  const instruction = buildTuxSystemInstruction(
+    params.firstName || 'there',
+    params.customInstructions,
+    settings.systemPersona,
+    params.contactCategory,
+    getAvailableStickerSummary(stickers)
+  );
+
+  const aiReply = await GeminiService.generateChatResponse({
+    prompt: params.prompt,
+    userId: params.userId,
+    systemInstruction: instruction,
+  });
+
+  const sent = await sendTuxReply(ctx, aiReply, stickers);
+  return { ...sent, rawReply: aiReply };
+}
+
+async function prepareBusinessReply(
+  fromId: number,
+  fromUsername: string | undefined,
+  fromFirstName: string | undefined,
+  isFromOfflineFlag?: boolean
+): Promise<{
+  shouldReply: boolean;
+  contact: ContactProfile | null;
+  allowedOwnerIds: number[];
+}> {
+  const allowedOwnerIds = CONFIG.allowedUserIds;
+  // Only the primary account owner (first ID) is considered "owner typing".
+  // If other allowed IDs (secondary accounts/friends) send messages, the bot will reply!
+  const isFromOwner = allowedOwnerIds.length > 0 && String(allowedOwnerIds[0]) === String(fromId);
+
+  if (isFromOwner) {
+    StorageService.recordOwnerActivity();
+    return { shouldReply: false, contact: null, allowedOwnerIds };
+  }
+
+  const settings = await StorageService.getSettings();
+  if (settings.replyOnlyWhenOffline) {
+    const telegramFlagOffline = Boolean(isFromOfflineFlag);
+    const presence = StorageService.getOwnerPresence(settings.offlineInactivityMinutes || 3);
+    if (!telegramFlagOffline && !presence.isOffline) {
+      return { shouldReply: false, contact: null, allowedOwnerIds };
+    }
+  }
+
+  const contact = await StorageService.recordContactInteraction(fromId, fromUsername, fromFirstName);
+  if (contact?.category === 'muted') {
+    return { shouldReply: false, contact, allowedOwnerIds };
+  }
+
+  return { shouldReply: true, contact, allowedOwnerIds };
+}
 
 export function getBot(): Bot {
   if (!isBotConfigured()) {
@@ -106,6 +228,7 @@ export function getBot(): Bot {
       `• \`/start\` — Open the main menu\n` +
       `• \`/rules\` — View active chat automation rules\n` +
       `• \`/mode <chat|concise|coder>\` — Switch AI persona\n` +
+      `• \`/stickers [pack_or_link]\` — View or add sticker packs\n` +
       `• \`/clear\` — Wipe conversation memory context\n` +
       `• \`/stats\` — View execution counts & storage info\n` +
       `• \`/help\` — Display this guide`;
@@ -162,6 +285,73 @@ export function getBot(): Bot {
 
     await StorageService.updateSettings({ systemPersona: newPersona });
     await ctx.reply(`✅ *AI Persona updated to: ${arg.toUpperCase()}*`, { parse_mode: 'Markdown' });
+  });
+
+  // /stickers
+  bot.command('stickers', async (ctx) => {
+    const arg = ctx.match?.trim();
+
+    if (arg?.toLowerCase() === 'clear') {
+      await StorageService.clearStickers();
+      await ctx.reply('🧹 *Sticker pool cleared.* Send any sticker or `/stickers <pack_name>` to add new ones.', {
+        parse_mode: 'Markdown',
+      });
+      return;
+    }
+
+    if (arg?.toLowerCase() === 'seed') {
+      await StorageService.clearStickers();
+      const seeded = ['HotCherry', 'UtyaDuck', 'BananaFun'];
+      let total = 0;
+      for (const pack of seeded) {
+        total += await indexStickerSet(ctx.api, pack, true);
+      }
+      const stickers = await StorageService.getStickers();
+      await ctx.reply(`🎨 *Starter sticker packs loaded!* Added ${total} stickers (${stickers.length} total).`, {
+        parse_mode: 'Markdown',
+      });
+      return;
+    }
+
+    if (arg) {
+      const packName = extractStickerSetName(arg);
+      if (!packName) {
+        await ctx.reply('⚠️ Send a valid Telegram sticker pack name or `t.me/addstickers/...` link.', {
+          parse_mode: 'Markdown',
+        });
+        return;
+      }
+
+      const added = await indexStickerSet(ctx.api, packName, true);
+      const total = (await StorageService.getStickers()).length;
+      if (added > 0) {
+        await ctx.reply(`✅ *Added ${added} stickers from \`${packName}\`!* Total in pool: ${total}.`, {
+          parse_mode: 'Markdown',
+        });
+      } else {
+        await ctx.reply(`ℹ️ Pack \`${packName}\` had no new stickers or could not be fetched. Total in pool: ${total}.`, {
+          parse_mode: 'Markdown',
+        });
+      }
+      return;
+    }
+
+    const stickers = await ensureStickerPool(ctx.api);
+    const sets = Array.from(new Set(stickers.map((s) => s.setName).filter(Boolean)));
+    const summary = getAvailableStickerSummary(stickers);
+
+    await ctx.reply(
+      `🎨 *Tux Sticker Pool*\n\n` +
+      `• *Stickers loaded:* ${stickers.length}\n` +
+      `• *Packs:* ${sets.length > 0 ? sets.join(', ') : 'None yet'}\n` +
+      `• *Moods:* ${summary || 'None yet'}\n\n` +
+      `*Add stickers:*\n` +
+      `• Send any sticker directly to Tux (auto-learns its whole pack!)\n` +
+      `• \`/stickers <pack_name_or_link>\` — Import a pack\n` +
+      `• \`/stickers seed\` — Reload starter packs\n` +
+      `• \`/stickers clear\` — Clear sticker pool`,
+      { parse_mode: 'Markdown' }
+    );
   });
 
   // /stats
@@ -311,11 +501,7 @@ export function getBot(): Bot {
     // Step 1: Check Automation Engine first
     const autoResult = await AutomationEngine.evaluate(text, userContext);
     if (autoResult.matched && autoResult.responseText) {
-      try {
-        await ctx.reply(autoResult.responseText, { parse_mode: 'Markdown' });
-      } catch {
-        await ctx.reply(autoResult.responseText);
-      }
+      await replyMarkdownSafe(ctx, autoResult.responseText);
       return;
     }
 
@@ -323,17 +509,10 @@ export function getBot(): Bot {
     try {
       await ctx.replyWithChatAction('typing');
 
-      const settings = await StorageService.getSettings();
-      const directToneInstruction = buildTuxSystemInstruction(
-        from.first_name || 'there',
-        undefined,
-        settings.systemPersona
-      );
-
-      const aiReply = await GeminiService.generateChatResponse({
-        prompt: text,
+      const { sentText, stickerEmoji } = await generateAndSendTuxChatReply(ctx, {
         userId: from.id,
-        systemInstruction: directToneInstruction,
+        firstName: from.first_name,
+        prompt: text,
       });
 
       // Log AI interaction
@@ -341,18 +520,43 @@ export function getBot(): Bot {
         userId: from.id,
         username: from.username,
         eventType: 'ai_response',
-        summary: `Tux replied to message (${text.slice(0, 30)}...)`,
+        summary: `Tux replied to message (${text.slice(0, 30)}...)${stickerEmoji ? ` [${stickerEmoji}]` : ''}`,
+        details: { sentText, stickerEmoji },
       });
-
-      try {
-        await ctx.reply(aiReply, { parse_mode: 'Markdown' });
-      } catch {
-        await ctx.reply(aiReply);
-      }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error('Error in message handling:', err);
       await ctx.reply(`⚠️ Sorry, something went wrong while processing: ${errMsg}`);
+    }
+  });
+
+  // --- Direct Sticker Handler ---
+  bot.on('message:sticker', async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+
+    const sticker = ctx.message.sticker;
+    await learnStickerFromMessage(ctx.api, sticker);
+
+    try {
+      await ctx.replyWithChatAction('typing');
+
+      const prompt = `[The user sent a sticker${sticker.emoji ? ` (${sticker.emoji})` : ''}. React naturally like a friend on Telegram — send a matching sticker back or a short casual reaction!]`;
+      const { sentText, stickerEmoji } = await generateAndSendTuxChatReply(ctx, {
+        userId: from.id,
+        firstName: from.first_name,
+        prompt,
+      });
+
+      await StorageService.addLog({
+        userId: from.id,
+        username: from.username,
+        eventType: 'ai_response',
+        summary: `Tux replied to sticker (${sticker.emoji || 'sticker'})${stickerEmoji ? ` with [${stickerEmoji}]` : ''}`,
+        details: { incomingEmoji: sticker.emoji, sentText, stickerEmoji },
+      });
+    } catch (err: unknown) {
+      console.error('Error handling incoming sticker:', err);
     }
   });
 
@@ -395,39 +599,13 @@ export function getBot(): Bot {
     const from = msg.from;
     const connectionId = msg.business_connection_id;
 
-    const allowedOwnerIds = CONFIG.allowedUserIds;
-    // Only the primary account owner (first ID) is considered "owner typing".
-    // If other allowed IDs (secondary accounts/friends) send messages, the bot will reply!
-    const isFromOwner = allowedOwnerIds.length > 0 && String(allowedOwnerIds[0]) === String(from.id);
-
-    // If the message was typed by the account owner themselves:
-    // Update their active presence timestamp (they are online) and do not reply
-    if (isFromOwner) {
-      StorageService.recordOwnerActivity();
-      return;
-    }
-
-    const settings = await StorageService.getSettings();
-
-    // Check if offline-only response is enforced
-    if (settings.replyOnlyWhenOffline) {
-      const telegramFlagOffline = Boolean(msg.is_from_offline);
-      const presence = StorageService.getOwnerPresence(settings.offlineInactivityMinutes || 3);
-      const isOffline = telegramFlagOffline || presence.isOffline;
-
-      if (!isOffline) {
-        // Owner is currently online and active! Let them answer personally.
-        return;
-      }
-    }
-
-    // Lookup or catalog contact profile and record interaction
-    const contact = await StorageService.recordContactInteraction(from.id, from.username, from.first_name);
-
-    // If contact is marked as MUTED, do not auto-reply
-    if (contact?.category === 'muted') {
-      return;
-    }
+    const { shouldReply, contact, allowedOwnerIds } = await prepareBusinessReply(
+      from.id,
+      from.username,
+      from.first_name,
+      msg.is_from_offline
+    );
+    if (!shouldReply) return;
 
     const isUrgent = contact?.escalateUrgent || /\b(urgent|emergency|asap|critical|call me)\b/i.test(text);
 
@@ -440,11 +618,7 @@ export function getBot(): Bot {
     // Step 1: Check Automation Engine
     const autoResult = await AutomationEngine.evaluate(text, contactContext);
     if (autoResult.matched && autoResult.responseText) {
-      try {
-        await ctx.reply(autoResult.responseText, { parse_mode: 'Markdown' });
-      } catch {
-        await ctx.reply(autoResult.responseText);
-      }
+      await replyMarkdownSafe(ctx, autoResult.responseText);
 
       // Notify owner in private bot chat
       if (allowedOwnerIds[0]) {
@@ -463,32 +637,28 @@ export function getBot(): Bot {
 
     // Step 2: AI Response as TUX (acting 100% human)
     try {
-      const businessToneInstruction = buildTuxSystemInstruction(
-        from.first_name || 'there',
-        contact?.customInstructions,
-        settings.systemPersona,
-        contact?.category
-      );
-
-      const aiReply = await GeminiService.generateChatResponse({
-        prompt: text,
+      const { sentText, stickerEmoji } = await generateAndSendTuxChatReply(ctx, {
         userId: from.id,
-        systemInstruction: businessToneInstruction,
+        firstName: from.first_name,
+        prompt: text,
+        customInstructions: contact?.customInstructions,
+        contactCategory: contact?.category,
       });
+
+      const replySummary = [
+        sentText ? `"${sentText}"` : '',
+        stickerEmoji ? `[Sticker ${stickerEmoji}]` : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
 
       await StorageService.addLog({
         userId: from.id,
         username: from.username,
         eventType: 'business_message',
         summary: `Tux replied to @${from.username || from.first_name || from.id}${contact ? ` [${contact.category}]` : ''}`,
-        details: { text, reply: aiReply, connectionId, category: contact?.category, isUrgent },
+        details: { text, reply: sentText, stickerEmoji, connectionId, category: contact?.category, isUrgent },
       });
-
-      try {
-        await ctx.reply(aiReply, { parse_mode: 'Markdown' });
-      } catch {
-        await ctx.reply(aiReply);
-      }
 
       // Notify owner in private bot chat
       if (allowedOwnerIds[0]) {
@@ -497,13 +667,71 @@ export function getBot(): Bot {
         try {
           await ctx.api.sendMessage(
             allowedOwnerIds[0],
-            `${urgentTag}📬 *Tux Replied to a Message ${categoryTag}*\n\n👤 *From:* ${from.first_name || 'Contact'} (@${from.username || 'unknown'})\n💬 *Their Message:* "${text}"\n💬 *Tux Replied:* "${aiReply}"`,
+            `${urgentTag}📬 *Tux Replied to a Message ${categoryTag}*\n\n👤 *From:* ${from.first_name || 'Contact'} (@${from.username || 'unknown'})\n💬 *Their Message:* "${text}"\n💬 *Tux Replied:* ${replySummary}`,
             { parse_mode: 'Markdown' }
           );
         } catch {}
       }
     } catch (err: unknown) {
       console.error('Error handling business message:', err);
+    }
+  });
+
+  // --- Telegram Business: Sticker Handler ---
+  bot.on('business_message:sticker', async (ctx) => {
+    const msg = ctx.businessMessage;
+    const from = msg.from;
+    const sticker = msg.sticker;
+    const connectionId = msg.business_connection_id;
+
+    // Auto-learn stickers sent by either the owner or contacts
+    await learnStickerFromMessage(ctx.api, sticker);
+
+    const { shouldReply, contact, allowedOwnerIds } = await prepareBusinessReply(
+      from.id,
+      from.username,
+      from.first_name,
+      msg.is_from_offline
+    );
+    if (!shouldReply) return;
+
+    try {
+      const prompt = `[The contact sent a sticker${sticker.emoji ? ` (${sticker.emoji})` : ''}. React naturally like a friend on Telegram — reply with a matching sticker or short casual reaction!]`;
+      const { sentText, stickerEmoji } = await generateAndSendTuxChatReply(ctx, {
+        userId: from.id,
+        firstName: from.first_name,
+        prompt,
+        customInstructions: contact?.customInstructions,
+        contactCategory: contact?.category,
+      });
+
+      const replySummary = [
+        sentText ? `"${sentText}"` : '',
+        stickerEmoji ? `[Sticker ${stickerEmoji}]` : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
+
+      await StorageService.addLog({
+        userId: from.id,
+        username: from.username,
+        eventType: 'business_message',
+        summary: `Tux replied to sticker from @${from.username || from.first_name || from.id}${contact ? ` [${contact.category}]` : ''}`,
+        details: { incomingEmoji: sticker.emoji, reply: sentText, stickerEmoji, connectionId, category: contact?.category },
+      });
+
+      if (allowedOwnerIds[0]) {
+        const categoryTag = contact?.category === 'vip' ? '⭐ VIP' : contact?.category ? `[${contact.category.toUpperCase()}]` : '';
+        try {
+          await ctx.api.sendMessage(
+            allowedOwnerIds[0],
+            `📬 *Tux Replied to a Sticker ${categoryTag}*\n\n👤 *From:* ${from.first_name || 'Contact'} (@${from.username || 'unknown'})\n🎭 *Their Sticker:* ${sticker.emoji || 'Sticker'}\n💬 *Tux Replied:* ${replySummary}`,
+            { parse_mode: 'Markdown' }
+          );
+        } catch {}
+      }
+    } catch (err: unknown) {
+      console.error('Error handling business sticker:', err);
     }
   });
 
