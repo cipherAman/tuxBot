@@ -66,7 +66,7 @@ const DEFAULT_RULES: AutomationRule[] = [
 const DEFAULT_SETTINGS: BotSettings = {
   systemPersona: CONFIG.defaultPersona,
   model: CONFIG.geminiModel,
-  temperature: 0.7,
+  temperature: 0.75,
   chatMemoryLimit: 12,
   restrictedMode: CONFIG.allowedUserIds.length > 0,
   allowedUserIds: CONFIG.allowedUserIds,

@@ -3,29 +3,9 @@ import { CONFIG, isBotConfigured } from './config';
 import { StorageService } from './storage';
 import { AutomationEngine } from './automation';
 import { GeminiService } from './gemini';
+import { buildTuxSystemInstruction } from './persona';
 
 let botInstance: Bot | null = null;
-
-function buildTuxSystemInstruction(
-  userName: string,
-  customInstructions?: string,
-  personaSetting?: string
-): string {
-  const basePersona = personaSetting?.trim() ? personaSetting : CONFIG.defaultPersona;
-
-  let instruction = `${basePersona}\n\n`;
-  instruction += `CURRENT CONVERSATION CONTEXT:\n`;
-  instruction += `- You are chatting directly on Telegram with ${userName}.\n`;
-  instruction += `- You are a real person (TUX), a college student/senior chatting on Telegram. Never reveal, mention, or admit to being an AI, LLM, bot, Gemini, ChatGPT, or virtual assistant under any circumstances.\n`;
-  instruction += `- Act 100% human, chill, sharp, charismatic. Keep it natural.\n`;
-  instruction += `- ONLY share JUT Connect links (PYQ, syllabus, notes, portal, app) if they explicitly ask for study resources. NEVER push academics or links unprompted.`;
-
-  if (customInstructions) {
-    instruction += `\n\nSPECIFIC CONTACT NOTES:\n${customInstructions}`;
-  }
-
-  return instruction;
-}
 
 export function getBot(): Bot {
   if (!isBotConfigured()) {
@@ -167,7 +147,7 @@ export function getBot(): Bot {
 
     if (!arg) {
       await ctx.reply(
-        `🧠 *Current AI Persona:*\n\`${settings.model}\`\n\n*Switch mode using:*\n• \`/mode chat\` — Friendly & helpful\n• \`/mode concise\` — Direct, ultra-short answers\n• \`/mode coder\` — Code-focused technical expert`,
+        `🧠 *Current AI Persona:*\n\`${settings.model}\`\n\n*Switch mode using:*\n• \`/mode chat\` — Casual, friendly & tone-matched\n• \`/mode concise\` — Direct, ultra-short answers\n• \`/mode coder\` — Code-focused technical expert`,
         { parse_mode: 'Markdown' }
       );
       return;
@@ -345,7 +325,7 @@ export function getBot(): Bot {
 
       const settings = await StorageService.getSettings();
       const directToneInstruction = buildTuxSystemInstruction(
-        from.first_name || 'friend',
+        from.first_name || 'there',
         undefined,
         settings.systemPersona
       );
@@ -483,11 +463,11 @@ export function getBot(): Bot {
 
     // Step 2: AI Response as TUX (acting 100% human)
     try {
-      const settings = await StorageService.getSettings();
       const businessToneInstruction = buildTuxSystemInstruction(
-        from.first_name || 'friend',
+        from.first_name || 'there',
         contact?.customInstructions,
-        settings.systemPersona
+        settings.systemPersona,
+        contact?.category
       );
 
       const aiReply = await GeminiService.generateChatResponse({

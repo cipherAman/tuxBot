@@ -75,7 +75,7 @@ export class GeminiService {
           const isLite = currentModel.includes('lite');
           const genConfig: Record<string, unknown> = {
             systemInstruction: systemInstruction,
-            temperature: options.temperature ?? settings.temperature ?? 0.7,
+            temperature: options.temperature ?? settings.temperature ?? 0.75,
           };
 
           // Disable extended thinking latency for conversational bot speed
@@ -93,7 +93,7 @@ export class GeminiService {
           // Strict TUX identity guard: Never leak third-party provider names
           const outputText = rawOutput
             .replace(/\b(I am powered by Google Gemini|I am powered by Gemini|powered by Google Gemini|powered by Gemini|I'm powered by Gemini|I am a large language model trained by Google)\b/gi, "I'm TUX")
-            .replace(/\b(Google Gemini|Gemini|ChatGPT|OpenAI)\b/g, 'Tux');
+            .replace(/\b(Google Gemini|Gemini|ChatGPT|OpenAI)\b/gi, 'Tux');
 
           // Save to chat history if userId provided
           if (options.userId) {
